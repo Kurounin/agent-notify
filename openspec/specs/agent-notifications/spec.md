@@ -16,8 +16,12 @@ The system SHALL accept normalized lifecycle events from Claude Code and OpenCod
 - **THEN** it SHALL submit one `began` event for that root
 
 #### Scenario: An OpenCode request is answered
-- **WHEN** the OpenCode adapter observes a reply for an attention request
-- **THEN** it SHALL submit an `attention-cleared` event with the same request identifier without resetting the active-turn timer
+- **WHEN** the OpenCode adapter observes a matching reply for an outstanding form or an outstanding permission for which it has already submitted attention
+- **THEN** it SHALL submit one `attention-cleared` event with the same request identifier without resetting the active-turn timer
+
+#### Scenario: An OpenCode permission settles before attention submission
+- **WHEN** the adapter observes a matching permission reply before starting the notifier for that request
+- **THEN** it SHALL submit neither `attention` nor `attention-cleared` for that request and SHALL preserve the active-turn timer
 
 #### Scenario: An OpenCode execution is interrupted
 - **WHEN** native `session.execution.interrupted` identifies a valid session with usable directory context
@@ -629,9 +633,58 @@ The repository SHALL declare supported macOS, Claude Code, and OpenCode ranges, 
 ### Requirement: Normalize native OpenCode permission and form attention
 The OpenCode adapter SHALL use only native `permission.asked/replied` and `form.created/replied/cancelled` attention events. It SHALL extract permission request IDs from `data.id` when asked and `data.requestID` when replied, and form IDs/session IDs from `data.form` when created and `data.id/sessionID` when settled. Attention SHALL be deduplicated by session, family, and request identifier; settlement SHALL clear only a matching observed request. Valid child requests SHALL remain observable independently of root lifecycle suppression. Forms owned by `global`, malformed requests, and requests lacking usable session-directory context SHALL be ignored. Form fields, answers, titles, URLs, and request metadata SHALL NOT be included in excerpts, normalized events, state, or diagnostics, and observation SHALL NOT reply or change host decisions.
 
+#### Scenario: A permission enters the grace period
+- **WHEN** the adapter first observes a valid `permission.asked` for a root or child session
+- **THEN** it SHALL wait one second from that ask before the request becomes eligible for one `attention` submission and require the request to remain open under current observation through submission
+- **AND** the grace period SHALL NOT delay lifecycle processing or other requests, and duplicate asks while outstanding SHALL NOT restart it
+
 #### Scenario: A child asks permission
-- **WHEN** a native permission request identifies a valid child session and request
+- **WHEN** a valid child permission remains open for one second and through submission
 - **THEN** the adapter SHALL emit one child-associated attention event without a child begin/completion event or a permission reply
+
+#### Scenario: A root permission stays open
+- **WHEN** a valid root permission remains open with no competing work or lookup delay
+- **THEN** the adapter SHALL submit no attention before 1,000 ms and SHALL submit one attention when the interval expires without requiring another host event
+- **AND** duplicate asks while outstanding SHALL neither restart the interval nor produce additional attention
+
+#### Scenario: OpenCode or a user answers quickly
+- **WHEN** the adapter observes a matching root or child reply within the first second, even if session lookup for either event is delayed
+- **THEN** it SHALL suppress both the permission alert and its clear
+
+#### Scenario: A reply arrives while attention waits for delivery
+- **WHEN** the interval has expired but an earlier notifier subprocess still blocks submission and a matching reply arrives
+- **THEN** the adapter SHALL discard the queued alert without submitting a clear for it
+
+#### Scenario: Permission attention has already been submitted
+- **WHEN** the adapter observes a matching reply while the submitted permission is still outstanding, even while the notifier is running
+- **THEN** under continued observation it SHALL submit one matching clear after attention in session order, even if an execution outcome follows the reply before the clear starts
+- **AND** it SHALL ignore duplicate replies
+
+#### Scenario: An execution ends before a reply
+- **WHEN** an execution succeeds, fails, is interrupted or is replaced before the adapter observes a reply to its submitted permission
+- **THEN** the adapter SHALL retire that request and ignore a later reply to it without submitting a clear
+
+#### Scenario: A fresh ask arrives without an observed start
+- **WHEN** a valid permission ask arrives without an observed execution start or after a prior execution outcome
+- **THEN** the adapter SHALL apply the same one-second rule from that ask, even if processing of the earlier outcome finishes later or the ask reuses an earlier identifier
+
+#### Scenario: Independent requests overlap
+- **WHEN** two permission requests with different identifiers in one session and a request reusing one identifier in another session overlap, and only one receives a prompt reply
+- **THEN** only the matching request SHALL be cancelled and the other requests SHALL retain their own deadlines
+
+#### Scenario: An execution or observation ends
+- **WHEN** a pending permission's execution succeeds, fails, is interrupted or is replaced, its session is deleted, ownership is lost, or the plugin stops before submission
+- **THEN** the old observation SHALL submit neither permission attention nor a matching clear, even after late asynchronous work finishes
+- **AND** existing lifecycle outcomes and any new execution's requests SHALL remain independent
+
+#### Scenario: A session moves while permission work is pending
+- **WHEN** a session moves while a permission is waiting or its attention or matching clear is queued
+- **THEN** an observer that retains ownership SHALL preserve the original deadline and submit still-valid work once in session order with current attribution
+- **AND** if ownership changes, the old observer SHALL discard unsubmitted permission work and the destination SHALL NOT replay pre-move requests or clears from a delayed lookup
+
+#### Scenario: A form or retry appears during the grace period
+- **WHEN** a valid form or actionable retry arrives while a permission is pending
+- **THEN** the adapter SHALL apply existing attention and deduplication rules without waiting for the permission deadline, even if the form has the same identifier
 
 #### Scenario: A native form is answered or cancelled
 - **WHEN** an observed `form.created` request receives matching `form.replied` or `form.cancelled`

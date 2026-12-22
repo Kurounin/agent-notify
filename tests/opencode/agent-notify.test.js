@@ -189,7 +189,9 @@ test("a bounded pending attention lookup cannot strand an expired candidate", as
   lookup.resolve(session("root"));
   await flush();
   await h.scheduler.advanceBy(50);
-  assert.deepEqual(h.kinds, ["began:root", "attention:root", "completed:root"]);
+  assert.deepEqual(h.kinds, ["began:root", "completed:root"]);
+  await h.scheduler.advanceBy(900);
+  assert.deepEqual(h.kinds, ["began:root", "completed:root", "attention:root"]);
 });
 
 test("metadata lookups expire after one second and late results cannot replace tracked relationships", async (t) => {
@@ -286,7 +288,7 @@ for (const [label, parentID] of [["malformed", {}], ["self-parent", "child"], ["
     assert.deepEqual(h.kinds, ["began:root"]);
     await h.emit(execution("child", "started"), status("child", "busy"), permission("child", "asked"));
     await h.settle("root");
-    await h.scheduler.advanceBy(50);
+    await h.scheduler.advanceBy(1000);
     assert.deepEqual(h.kinds, ["began:root", "reset:child", "attention:child"]);
     assert.ok(h.events.filter((event) => event.session_id === "child")
       .every((event) => event.session_dir === "/work/resolved-child"));
@@ -352,15 +354,281 @@ test("unresolved directory never falls back to ctx.location; native event locati
   assert.equal(h.events[1].event, "completed");
 });
 
+for (const [id, control] of [["root", "began:root"], ["child", "reset:child"]]) {
+  test(`${id} permission answered at 999 ms sends neither attention nor clear`, async (t) => {
+    const h = createHarness(t, { sessions: tree });
+    await h.emit(execution(id, "started"), permission(id, "asked"));
+    await h.scheduler.advanceBy(999);
+    await h.emit(permission(id, "replied"));
+    await h.scheduler.advanceBy(1001);
+    assert.deepEqual(h.kinds, [control]);
+  });
+
+  test(`${id} permission becomes eligible one second from intake including lookup time`, async (t) => {
+    const lookup = deferred();
+    let delayed = false;
+    const h = createHarness(t, { getSession: () => delayed ? lookup.promise : tree[id] });
+    await h.emit(execution(id, "started"));
+    delayed = true;
+    await h.emit(permission(id, "asked"));
+    await h.scheduler.advanceBy(500);
+    lookup.resolve(tree[id]);
+    await flush();
+    await h.scheduler.advanceBy(499);
+    assert.deepEqual(h.kinds, [control]);
+    await h.scheduler.advanceBy(1);
+    assert.deepEqual(h.kinds, [control, `attention:${id}`]);
+    await h.emit(permission(id, "replied"));
+    assert.deepEqual(h.kinds, [control, `attention:${id}`, `attention-cleared:${id}`]);
+  });
+}
+
+for (const hasContext of [false, true]) {
+  test(`overlapping same-ID asks use the first valid deadline (first has context: ${hasContext})`, async (t) => {
+    const first = deferred();
+    const lookups = [first.promise, tree.root, tree.root];
+    const h = createHarness(t, { getSession: () => lookups.shift() });
+    await h.emit(permission("root", "asked"));
+    await h.scheduler.advanceBy(200);
+    await h.emit(permission("root", "asked"));
+    first.resolve(hasContext ? tree.root : undefined);
+    await flush();
+    await h.scheduler.advanceBy(hasContext ? 799 : 999);
+    assert.deepEqual(h.events, []);
+    await h.scheduler.advanceBy(1);
+    assert.deepEqual(h.kinds, ["attention:root"]);
+    await h.scheduler.advanceBy(1000);
+    await h.emit(permission("root", "replied"));
+    assert.deepEqual(h.kinds, ["attention:root", "attention-cleared:root"]);
+    assert.deepEqual(h.scheduler.pending, []);
+  });
+}
+
+test("a reply at intake cancels an unresolved permission before either lookup finishes", async (t) => {
+  const ask = deferred();
+  const reply = deferred();
+  const lookups = [tree.root, ask.promise, reply.promise];
+  const h = createHarness(t, { getSession: () => lookups.shift() });
+  await h.emit(execution("root", "started"), permission("root", "asked"));
+  await h.scheduler.advanceBy(999);
+  await h.emit(permission("root", "replied"));
+  await h.scheduler.advanceBy(1);
+  assert.deepEqual(h.kinds, ["began:root"]);
+  ask.resolve(tree.root);
+  reply.resolve(tree.root);
+  await h.scheduler.advanceBy(1000);
+  assert.deepEqual(h.kinds, ["began:root"]);
+  assert.deepEqual(h.scheduler.pending, []);
+});
+
+test("a reply cancels queued permission attention even while its own lookup stalls", async (t) => {
+  const began = deferred();
+  const reply = deferred();
+  let delayed = false;
+  const h = createHarness(t, { getSession: () => delayed ? reply.promise : tree.root,
+    delivery: (event) => event.event === "began" ? began.promise : Promise.resolve(0) });
+  await h.emit(execution("root", "started"), permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
+  delayed = true;
+  await h.emit(permission("root", "replied"));
+  began.resolve(0);
+  await flush();
+  assert.deepEqual(h.kinds, ["began:root"]);
+  reply.resolve(tree.root);
+  await flush();
+  assert.deepEqual(h.kinds, ["began:root"]);
+  assert.deepEqual(h.scheduler.pending, []);
+});
+
+test("a reply during submitted attention clears once before a subsequent failure", async (t) => {
+  const attention = deferred();
+  const reply = deferred();
+  let delayed = false;
+  const h = createHarness(t, { getSession: () => delayed ? reply.promise : tree.root,
+    delivery: (event) => event.event === "attention" ? attention.promise : Promise.resolve(0) });
+  await h.emit(execution("root", "started"), permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
+  delayed = true;
+  await h.emit(permission("root", "replied"));
+  delayed = false;
+  await h.emit(permission("root", "replied"), failure("root"));
+  reply.resolve(tree.root);
+  await flush();
+  assert.deepEqual(h.kinds, ["began:root", "attention:root"]);
+  attention.resolve(0);
+  await flush();
+  assert.deepEqual(h.kinds, ["began:root", "attention:root", "attention-cleared:root", "failed:root"]);
+  assert.equal(h.events[2].request_id, "request");
+});
+
+for (const [outcome, result] of [["succeeded", "completed:root"], ["failed", "failed:root"], ["interrupted", "reset:root"]]) {
+  test(`${outcome} cancels pending and queued permissions before its lookup finishes`, async (t) => {
+    const began = deferred();
+    const lookup = deferred();
+    let delayed = false;
+    const h = createHarness(t, { getSession: () => delayed ? lookup.promise : tree.root,
+      delivery: (event) => event.event === "began" ? began.promise : Promise.resolve(0) });
+    await h.emit(execution("root", "started"), permission("root", "asked", "queued"));
+    await h.scheduler.advanceBy(1000);
+    await h.emit(permission("root", "asked"));
+    await h.scheduler.advanceBy(900);
+    delayed = true;
+    await h.emit(execution("root", outcome));
+    began.resolve(0);
+    await h.scheduler.advanceBy(200);
+    assert.deepEqual(h.kinds, ["began:root"]);
+    lookup.resolve(tree.root);
+    await h.emit(permission("root", "replied"), permission("root", "replied", "queued"));
+    await h.scheduler.advanceBy(1000);
+    assert.deepEqual(h.kinds, ["began:root", result]);
+    assert.deepEqual(h.scheduler.pending, []);
+  });
+}
+
+test("a delayed outcome cannot retire a reused permission from the next execution", async (t) => {
+  const outcome = deferred();
+  let delayed = false;
+  const h = createHarness(t, { getSession: () => delayed ? outcome.promise : tree.root });
+  await h.emit(execution("root", "started"), permission("root", "asked"));
+  await h.scheduler.advanceBy(600);
+  delayed = true;
+  await h.emit(failure("root"));
+  delayed = false;
+  await h.emit(status("root", "busy"), permission("root", "asked"), execution("root", "started"));
+  await h.scheduler.advanceBy(500);
+  assert.deepEqual(h.kinds, ["began:root"]);
+  outcome.resolve(tree.root);
+  await flush();
+  await h.scheduler.advanceBy(499);
+  assert.deepEqual(h.kinds, ["began:root", "failed:root", "began:root"]);
+  await h.scheduler.advanceBy(1);
+  await h.emit(permission("root", "replied"));
+  assert.deepEqual(h.kinds.slice(3), ["attention:root", "attention-cleared:root"]);
+});
+
+test("a retry after a delayed root failure leaves a fresh same-ID permission on its own schedule", async (t) => {
+  const outcome = deferred();
+  let delayed = false;
+  const h = createHarness(t, { getSession: () => delayed ? outcome.promise : tree.root });
+  await h.emit(execution("root", "started"));
+  delayed = true;
+  await h.emit(failure("root"));
+  delayed = false;
+  const retry = status("root", "retry", { attempt: 2, action: { title: "private-retry-sentinel" } });
+  await h.emit(permission("root", "asked", "retry:2"), retry, retry);
+  outcome.resolve(tree.root);
+  await flush();
+  assert.deepEqual(h.kinds, ["began:root", "failed:root", "attention:root"]);
+  await h.scheduler.advanceBy(1000);
+  await h.emit(permission("root", "replied", "retry:2"));
+  assert.deepEqual(h.kinds.slice(3), ["attention:root", "attention-cleared:root"]);
+});
+
+test("a child retry retires an earlier ask even when the child relationship resolves late", async (t) => {
+  const first = deferred();
+  const lookups = [first.promise, tree.child, tree.child];
+  const h = createHarness(t, { getSession: () => lookups.shift() });
+  await h.emit(permission("child", "asked"));
+  await h.scheduler.advanceBy(300);
+  await h.emit(status("child", "retry", { attempt: 1 }));
+  first.resolve(tree.child);
+  await flush();
+  await h.scheduler.advanceBy(1000);
+  await h.emit(permission("child", "replied"));
+  assert.deepEqual(h.kinds, ["reset:child"]);
+  assert.deepEqual(h.scheduler.pending, []);
+});
+
+test("a duplicate start after a delayed child retry preserves the new ask's deadline", async (t) => {
+  const retry = deferred();
+  const lookups = [retry.promise, tree.child, tree.child];
+  const h = createHarness(t, { getSession: () => lookups.shift() });
+  await h.emit(status("child", "retry", { attempt: 1 }), permission("child", "asked"));
+  await h.scheduler.advanceBy(300);
+  await h.emit(execution("child", "started"));
+  retry.resolve(tree.child);
+  await flush();
+  await h.scheduler.advanceBy(699);
+  assert.deepEqual(h.kinds, ["reset:child"]);
+  await h.scheduler.advanceBy(1);
+  assert.deepEqual(h.kinds, ["reset:child", "attention:child"]);
+});
+
+for (const id of ["root", "child"]) {
+  test(`a retry resolving past the deadline replaces only a child execution (${id})`, async (t) => {
+    const retry = deferred();
+    const lookups = [undefined, retry.promise];
+    const h = createHarness(t, { getSession: () => lookups.shift() });
+    await h.emit({ ...permission(id, "asked"), location: tree[id].location });
+    await h.scheduler.advanceBy(900);
+    await h.emit(status(id, "retry", { attempt: 1 }));
+    await h.scheduler.advanceBy(100);
+    assert.deepEqual(h.events, []);
+    retry.resolve(tree[id]);
+    await flush();
+    await h.scheduler.advanceBy(1000);
+    assert.deepEqual(h.kinds, id === "child" ? ["reset:child"] : ["attention:root"]);
+    assert.deepEqual(h.scheduler.pending, []);
+  });
+}
+
+test("fresh asks work without a start and after an outcome; a new activation retires both pending and submitted asks", async (t) => {
+  const h = createHarness(t);
+  await h.emit(permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
+  await h.emit(execution("root", "succeeded"), permission("root", "replied"), permission("root", "asked"));
+  await h.scheduler.advanceBy(999);
+  assert.deepEqual(h.kinds, ["attention:root"]);
+  await h.scheduler.advanceBy(1);
+  await h.emit(permission("root", "asked", "pending"), status("root", "busy"), permission("root", "replied"));
+  assert.deepEqual(h.scheduler.pending, []);
+  await h.scheduler.advanceBy(1001);
+  assert.deepEqual(h.kinds, ["attention:root", "attention:root", "began:root"]);
+});
+
+test("overlapping permissions keep the first deadline per session and request", async (t) => {
+  const h = createHarness(t, { sessions: tree });
+  await h.emit(execution("root", "started"), execution("child", "started"), permission("child", "asked"));
+  await h.scheduler.advanceBy(300);
+  await h.emit(permission("root", "asked"), permission("root", "asked", "other"));
+  await h.scheduler.advanceBy(300);
+  await h.emit(permission("child", "asked"), permission("root", "replied"));
+  await h.scheduler.advanceBy(400);
+  assert.deepEqual(h.kinds, ["began:root", "reset:child", "attention:child"]);
+  await h.emit(permission("child", "asked"));
+  await h.scheduler.advanceBy(299);
+  assert.equal(h.events.length, 3);
+  await h.scheduler.advanceBy(1);
+  assert.equal(h.events.at(-1).request_id, "other");
+  await h.scheduler.advanceBy(1000);
+  await h.settle("child");
+  await h.scheduler.advanceBy(50);
+  assert.deepEqual(h.kinds, ["began:root", "reset:child", "attention:child", "attention:root"]);
+});
+
 test("permission/form attention uses exact native IDs, matching family and child scope", async (t) => {
   const h = createHarness(t, { sessions: tree });
   await h.emit(execution("root", "started"), execution("child", "started"), permission("child", "asked"),
     permission("child", "asked"), form("child", "created"), form("child", "created"),
-    permission("child", "replied", "unmatched"), form("root", "replied"), permission("child", "replied"),
-    permission("child", "replied"), form("child", "cancelled"), form("child", "replied"));
-  assert.deepEqual(h.kinds, ["began:root", "reset:child", "attention:child", "attention:child",
-    "attention-cleared:child", "attention-cleared:child"]);
+    permission("child", "replied", "unmatched"), permission("root", "replied"), form("root", "replied"),
+    form("child", "cancelled"), form("child", "replied"));
+  assert.deepEqual(h.kinds, ["began:root", "reset:child", "attention:child", "attention-cleared:child"]);
+  await h.scheduler.advanceBy(1000);
+  await h.emit(permission("child", "replied"), permission("child", "replied"));
+  assert.deepEqual(h.kinds, ["began:root", "reset:child", "attention:child", "attention-cleared:child",
+    "attention:child", "attention-cleared:child"]);
   assert.deepEqual(h.events.slice(2).map((event) => event.request_id), ["request", "request", "request", "request"]);
+  assert.equal(JSON.stringify(h.events).includes("private-"), false);
+});
+
+test("a form reply clears only the form once during a same-ID permission's grace period", async (t) => {
+  const h = createHarness(t);
+  await h.emit(permission("root", "asked"), form("root", "created"), form("root", "replied"),
+    form("root", "replied"), form("root", "cancelled"));
+  assert.deepEqual(h.kinds, ["attention:root", "attention-cleared:root"]);
+  await h.scheduler.advanceBy(1000);
+  assert.deepEqual(h.kinds, ["attention:root", "attention-cleared:root", "attention:root"]);
+  assert.ok(h.events.every((event) => event.request_id === "request"));
   assert.equal(JSON.stringify(h.events).includes("private-"), false);
 });
 
@@ -371,8 +639,10 @@ test("global forms and malformed nesting/IDs are ignored without ending observat
     native("permission.replied", "root", { id: "wrong-field" }), native("permission.asked", "x".repeat(257), { id: "request" }),
     native("permission.asked", "root", { id: "control\nrequest" }), { type: "session.status", data: [] },
     { type: "session.execution.started", data: { sessionID: {} } }, null);
+  assert.deepEqual(h.getRequests, []);
   assert.deepEqual(h.events, []);
   await h.emit(permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
   assert.deepEqual(h.kinds, ["attention:root"]);
 });
 
@@ -392,8 +662,10 @@ test("ignores V1 properties, deprecated/alias events and step/tool failures", as
 
 test("actionable retries are deduplicated attention, ordinary retries are not failure", async (t) => {
   const h = createHarness(t, { sessions: tree });
-  await h.emit(execution("root", "started"), status("child", "retry", { attempt: 2, action: { title: "private-retry-sentinel" } }),
+  await h.emit(execution("root", "started"), permission("root", "asked"),
+    status("child", "retry", { attempt: 2, action: { title: "private-retry-sentinel" } }),
     status("child", "retry", { attempt: 2, action: { title: "private-retry-sentinel" } }));
+  assert.deepEqual(h.kinds, ["began:root", "reset:child", "attention:child"]);
   await h.settle("root");
   await h.scheduler.advanceBy(50);
   assert.deepEqual(h.kinds, ["began:root", "reset:child", "attention:child"]);
@@ -422,7 +694,9 @@ for (const terminal of ["failed", "interrupted"]) {
     await h.emit(execution("root", "started"),
       terminal === "failed" ? failure("root") : execution("root", "interrupted", { reason: "user" }),
       status("root", "retry", { attempt: 1 }), status("root", "busy"),
-      permission("root", "asked"), status("root", "busy"), permission("root", "replied"));
+      permission("root", "asked"), status("root", "busy"));
+    await h.scheduler.advanceBy(1000);
+    await h.emit(permission("root", "replied"));
     await h.settle("root");
     await h.scheduler.advanceBy(50);
     assert.deepEqual(h.kinds, ["began:root", `${terminal === "failed" ? "failed" : "reset"}:root`,
@@ -435,6 +709,7 @@ for (const terminal of ["failed", "interrupted"]) {
     for (let index = 0; index < 2; index += 1) {
       await h.emit(execution("child", "started"), status("child", "busy"), execution("child", "started"),
         permission("child", "asked", `request-${index}`), status("child", "busy"));
+      await h.scheduler.advanceBy(1000);
       await h.emit(terminal === "failed" ? failure("child") : execution("child", "interrupted", { reason: "user" }));
       await h.emit(terminal === "failed" ? failure("child") : execution("child", "interrupted", { reason: "user" }),
         status("child", "idle"), permission("child", "replied", `request-${index}`));
@@ -448,6 +723,7 @@ for (const terminal of ["failed", "interrupted"]) {
   test(`root ${terminal} prevents later success/idle completion and clears attention`, async (t) => {
     const h = createHarness(t);
     await h.emit(execution("root", "started"), permission("root", "asked"));
+    await h.scheduler.advanceBy(1000);
     await h.emit(terminal === "failed" ? failure("root") : execution("root", "interrupted", { reason: "user" }));
     await h.emit(status("root", "idle"), execution("root", "succeeded"), permission("root", "replied"));
     await h.scheduler.advanceBy(50);
@@ -611,6 +887,7 @@ test("nested shell creation discards a completion queued behind slow attention d
   const h = createHarness(t, { sessions: tree, delivery(event) { return event.event === "attention" ? delivery.promise : Promise.resolve(0); } });
   await h.emit(execution("root", "started"), native("session.created", "child", { parentID: "root", location: tree.child.location }),
     permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
   await h.settle("root");
   await h.scheduler.advanceBy(50);
   assert.equal(h.contextRequests.length, 1);
@@ -729,6 +1006,7 @@ test("stalled attention delivery does not block intake; queued completion is can
   const delivery = deferred();
   const h = createHarness(t, { delivery(event) { return event.event === "attention" ? delivery.promise : Promise.resolve(0); } });
   await h.emit(execution("root", "started"), permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
   await h.settle("root");
   await h.scheduler.advanceBy(50);
   assert.deepEqual(h.kinds, ["began:root", "attention:root"]);
@@ -746,8 +1024,10 @@ test("nested activation also cancels a completion waiting behind a root attentio
   const h = createHarness(t, { sessions: tree, delivery(event) { return event.event === "attention" ? delivery.promise : Promise.resolve(0); } });
   await h.emit(execution("root", "started"), native("session.created", "child", { parentID: "root", location: { directory: "/work/child" } }),
     permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
   await h.settle("root");
   await h.scheduler.advanceBy(50);
+  assert.deepEqual(h.kinds, ["began:root", "attention:root"]);
   await h.emit(execution("grandchild", "started"));
   delivery.resolve(0);
   await flush();
@@ -804,12 +1084,105 @@ test("same-owner child movement preserves the queued reset needed after a stalle
   assert.equal(h.kinds.at(-1), "completed:root");
 });
 
-test("a same-owner move invalidates old candidates and queued events, resolving display from session metadata", async (t) => {
+for (const blocked of ["initial lookup", "unrelated lookup"]) {
+  test(`a same-owner move preserves the first ask before session reduction (${blocked})`, async (t) => {
+    const lookup = deferred();
+    const { location } = tree.root;
+    let delayed = true;
+    const h = createHarness(t, { location, getSession: (id) =>
+      delayed && (blocked === "initial lookup" || id === "other") ? lookup.promise : session(id) });
+    if (blocked === "unrelated lookup") await h.emit(execution("other", "started"));
+    else await h.emit(native("session.created", "root", { location }));
+    await h.emit(execution("root", "started"), permission("root", "asked"));
+    await h.scheduler.advanceBy(500);
+    delayed = false;
+    await h.emit(moved(location.directory));
+    lookup.resolve(blocked === "initial lookup" ? tree.root : session("other"));
+    await flush();
+    await h.scheduler.advanceBy(499);
+    assert.deepEqual(h.kinds, ["began:root"]);
+    await h.scheduler.advanceBy(1);
+    assert.deepEqual(h.kinds, ["began:root", "attention:root"]);
+    assert.equal(h.events.at(-1).session_dir, location.directory);
+  });
+}
+
+test("a same-owner move preserves the deadline even while the ask lookup is pending", async (t) => {
+  const lookup = deferred();
+  let delayed = false;
+  const h = createHarness(t, { ...at("/work/root"), getSession: () => delayed ? lookup.promise : tree.root });
+  await h.emit(execution("root", "started"));
+  delayed = true;
+  await h.emit(permission("root", "asked"));
+  await h.scheduler.advanceBy(600);
+  delayed = false;
+  await h.emit(moved("/work/root"));
+  lookup.resolve(session("root", undefined, "/work/obsolete"));
+  await h.scheduler.advanceBy(399);
+  assert.deepEqual(h.kinds, ["began:root"]);
+  await h.scheduler.advanceBy(1);
+  assert.deepEqual(h.kinds, ["began:root", "attention:root"]);
+  assert.equal(h.events.at(-1).session_dir, "/work/root");
+});
+
+test("a same-owner move keeps a queued clear and attention in order with current attribution", async (t) => {
+  const stalled = deferred();
+  let available = false;
+  const h = createHarness(t, { ...at("/work/root"), getSession: () => available ? tree.root : undefined,
+    delivery: (event) => event.event === "attention" ? stalled.promise : Promise.resolve(0) });
+  await h.emit({ ...permission("root", "asked", "first"), ...at("/work/previous") });
+  await h.scheduler.advanceBy(1000);
+  await h.emit(permission("root", "replied", "first"), permission("root", "asked", "second"));
+  await h.scheduler.advanceBy(1000);
+  assert.deepEqual(h.kinds, ["attention:root"]);
+  available = true;
+  await h.emit(moved("/work/root"), permission("root", "replied", "first"));
+  stalled.resolve(0);
+  await flush();
+  await h.emit(permission("root", "replied", "second"));
+  assert.deepEqual(h.events.map(({ event, request_id, session_dir }) => [event, request_id, session_dir]), [
+    ["attention", "first", "/work/previous"],
+    ["attention-cleared", "first", "/work/root"],
+    ["attention", "second", "/work/root"],
+    ["attention-cleared", "second", "/work/root"],
+  ]);
+});
+
+test("a move drops queued permission work and the destination's unresolved pre-move asks", async (t) => {
+  const stalled = deferred();
+  const lookup = deferred();
+  let where = "/work/a";
+  const host = createHost(t);
+  const a = host.start({ ...at("/work/a"), getSession: (id) => session(id, undefined, where),
+    delivery: () => stalled.promise });
+  const b = host.start({ ...at("/work/b"), getSession: (id) =>
+    where === "/work/a" ? lookup.promise : session(id, undefined, where) });
+  await host.emit(permission("root", "asked", "first"), permission("root", "asked", "queued"));
+  await host.scheduler.advanceBy(1000);
+  await host.emit(permission("root", "replied", "first"), permission("root", "asked", "waiting"));
+  where = "/work/b";
+  await host.emit(moved(where));
+  lookup.resolve(session("root", undefined, where));
+  stalled.resolve(0);
+  await flush();
+  assert.deepEqual(host.scheduler.pending, []);
+  await host.scheduler.advanceBy(1001);
+  await host.emit(permission("root", "replied", "waiting"));
+  assert.deepEqual(a.kinds, ["attention:root"]);
+  assert.deepEqual(b.events, []);
+  await host.emit(permission("root", "asked", "waiting"));
+  await host.scheduler.advanceBy(1000);
+  assert.deepEqual(b.kinds, ["attention:root"]);
+  assert.equal(b.events[0].session_dir, where);
+});
+
+test("a same-owner move invalidates old completion candidates without reviving retired permissions", async (t) => {
   const sessions = { root: session("root", undefined, "/work/moved-project") };
   const delivery = deferred();
   const h = createHarness(t, { sessions, location: { directory: "/work/moved-project" },
     delivery(event) { return event.event === "attention" ? delivery.promise : Promise.resolve(0); } });
   await h.emit(execution("root", "started"), permission("root", "asked"), permission("root", "asked", "queued"));
+  await h.scheduler.advanceBy(1000);
   await h.settle("root");
   await h.scheduler.advanceBy(50);
   await h.emit(native("session.moved", "root", { location: { directory: "/work/moved-project" }, projectID: "project" }));
@@ -864,7 +1237,9 @@ for (const sameDirectory of [false, true]) {
     router.attach(oldLocation, outgoing.stream);
     router.attach(newLocation, incoming.stream);
     await router.emit(native("session.created", "root", { location: oldLocation }), execution("root", "started"),
-      permission("root", "asked"), permission("root", "asked", "queued"), execution("root", "succeeded"));
+      permission("root", "asked"), permission("root", "asked", "queued"));
+    await outgoing.scheduler.advanceBy(1000);
+    await router.emit(execution("root", "succeeded"));
     await outgoing.scheduler.advanceBy(50);
     assert.deepEqual(outgoing.kinds, ["began:root", "attention:root"]);
     sessions.root = { id: "root", location: newLocation };
@@ -889,12 +1264,15 @@ test("late lookup after movement cannot revive obsolete location or queued event
   let delayed = false;
   const h = createHarness(t, { getSession() { return delayed ? lookup.promise : session("root"); } });
   await h.emit(execution("root", "started"));
+  await h.emit(permission("root", "asked", "waiting"));
   delayed = true;
   await h.emit(permission("root", "asked"));
   await h.emit(native("session.moved", "root", { location: { directory: "/work/new" }, projectID: "project" }));
   delayed = false;
   lookup.resolve(session("root", undefined, "/work/obsolete"));
   await flush();
+  assert.deepEqual(h.scheduler.pending, []);
+  await h.scheduler.advanceBy(1001);
   assert.deepEqual(h.kinds, ["began:root"]);
 });
 
@@ -904,13 +1282,15 @@ test("deletion silently resets, invalidates pending lookup and never revives old
   const h = createHarness(t, { getSession() { return delayed ? lookup.promise : session("root"); } });
   await h.emit(execution("root", "started"));
   await h.settle("root");
+  await h.emit(permission("root", "asked", "waiting"));
   delayed = true;
   await h.emit(permission("root", "asked"));
   await h.emit(native("session.deleted", "root"));
   lookup.resolve(session("root"));
   await flush();
   await h.emit(status("root", "idle"), execution("root", "succeeded"));
-  await h.scheduler.advanceBy(50);
+  assert.deepEqual(h.scheduler.pending, []);
+  await h.scheduler.advanceBy(1001);
   assert.deepEqual(h.kinds, ["began:root", "reset:root"]);
 });
 
@@ -1008,10 +1388,16 @@ test("attention, clears and failures reaching every instance are submitted only 
   const host = createHost(t, { sessions: { root: session("root", undefined, "/work/a") } });
   const a = host.start(at("/work/a"));
   const b = host.start(at("/work/b"));
-  await host.emit(execution("root", "started"), permission("root", "asked"), permission("root", "replied"),
+  await host.emit(execution("root", "started"), permission("root", "asked"));
+  await host.scheduler.advanceBy(1000);
+  await host.emit(permission("root", "replied"),
     form("root", "created", "form"), form("root", "cancelled", "form"), failure("root"));
   assert.deepEqual(a.kinds, ["began:root", "attention:root", "attention-cleared:root", "attention:root",
     "attention-cleared:root", "failed:root"]);
+  assert.deepEqual(a.events.slice(1, 3), ["attention", "attention-cleared"].map((event) => ({
+    source: "opencode", session_id: "root", session_dir: "/work/a", request_id: "request", event,
+  })));
+  assert.equal(JSON.stringify(a.events).includes("private-"), false);
   assert.deepEqual(b.events, []);
 });
 
@@ -1126,7 +1512,13 @@ test("a child at another location notifies from there and does not hold its root
   await host.emit(execution("root", "started"), execution("child", "started"), permission("child", "asked"),
     execution("root", "succeeded"));
   await host.scheduler.advanceBy(50);
-  await host.emit(failure("child"));
+  assert.deepEqual(a.kinds, ["began:root", "completed:root"]);
+  await host.emit(status("child", "busy"), execution("child", "started"), permission("child", "asked"));
+  await host.scheduler.advanceBy(949);
+  assert.deepEqual(b.kinds, ["reset:child"]);
+  await host.scheduler.advanceBy(1);
+  assert.deepEqual(b.kinds, ["reset:child", "attention:child"]);
+  await host.emit(failure("child"), permission("child", "replied"));
   assert.deepEqual(a.kinds, ["began:root", "completed:root"]);
   assert.deepEqual(b.kinds, ["reset:child", "attention:child", "failed:child"]);
   assert.ok(b.events.every((event) => event.session_dir === "/work/b"));
@@ -1164,8 +1556,9 @@ for (const [label, getSession] of [["fails", () => { throw new Error("private lo
     const host = createHost(t, { getSession });
     const a = host.start(at("/work/a"));
     const b = host.start(at("/work/b"));
-    await host.emit(execution("root", "started"), permission("root", "asked"), execution("root", "succeeded"),
-      status("root", "idle"));
+    await host.emit(execution("root", "started"), permission("root", "asked"));
+    await host.scheduler.advanceBy(1000);
+    await host.emit(execution("root", "succeeded"), status("root", "idle"));
     await host.scheduler.advanceBy(50);
     assert.deepEqual(a.events, []);
     assert.deepEqual(b.events, []);
@@ -1190,8 +1583,9 @@ test("a foreign session costs one lookup until deletion, and its late events aft
   } });
   const a = host.start(at("/work/a"));
   const b = host.start(at("/work/b"));
-  await host.emit(execution("root", "started"), status("root", "busy"), permission("root", "asked"),
-    permission("root", "replied"), shellCreated("sh_one", "root"), shellExited("sh_one"), execution("root", "succeeded"),
+  await host.emit(execution("root", "started"), status("root", "busy"), permission("root", "asked"));
+  await host.scheduler.advanceBy(1000);
+  await host.emit(permission("root", "replied"), shellCreated("sh_one", "root"), shellExited("sh_one"), execution("root", "succeeded"),
     status("root", "idle"));
   await host.scheduler.advanceBy(50);
   assert.equal(b.getRequests.length, 1);
@@ -1249,8 +1643,9 @@ test("a begin queued before a lookup relinquished its session is not revived whe
       return session(id, undefined, lookups === 3 ? "/work/a" : "/work/b");
     },
     delivery: (event) => event.event === "attention" ? stalled.promise : Promise.resolve(0) });
-  await h.emit({ ...permission("root", "asked", "r1"), ...at("/work/a") }, execution("root", "started"));
-  await h.emit(permission("root", "replied", "r1"));
+  await h.emit({ ...permission("root", "asked", "r1"), ...at("/work/a") });
+  await h.scheduler.advanceBy(1000);
+  await h.emit(execution("root", "started"), permission("root", "replied", "r1"));
   await h.emit(moved("/work/b"));
   stalled.resolve(0);
   await h.scheduler.advanceBy(50);
@@ -1268,10 +1663,11 @@ for (const stop of ["cleanup", "end", "error"]) {
     await h.settle("root");
     await h.scheduler.advanceBy(50);
     delayed = true;
-    await h.emit(shellCreated("sh_one", "root"));
+    await h.emit(shellCreated("sh_one", "root"), permission("root", "asked"));
     if (stop === "cleanup") h.cleanup();
     else h.stream.end(stop === "error" ? new Error("private-stream-sentinel") : undefined);
     await flush();
+    assert.deepEqual(h.scheduler.pending, []);
     lookup.resolve(session("root"));
     context.resolve([assistant(text("stale"))]);
     await flush();
@@ -1359,6 +1755,7 @@ test("a known independent tree's sustained lookup stalls do not starve completio
   assert.deepEqual(h.kinds, ["began:root", "began:other", "completed:root", "began:root", "completed:root"]);
   assert.equal(lookups.length, 5);
   for (const lookup of [...lookups].reverse()) { lookup.resolve(session("other")); await flush(); }
+  await h.scheduler.advanceBy(900);
   assert.deepEqual(h.events.filter((event) => event.session_id === "other").map((event) => event.request_id),
     ["", "request-0", "request-1", "request-2", "request-3", "request-4"]);
 });
@@ -1488,7 +1885,9 @@ test("inherited server pane variables and arbitrary metadata never change projec
   const h = createHarness(t, { sessions: { root: { ...session("root", undefined, "/work/actual-project"),
     metadata: { TMUX_PANE: "%99", pane: "%88", directory: "/work/wrong-terminal" } } } });
   await h.complete("root");
-  await h.emit(permission("root", "asked"), failure("root"));
+  await h.emit(permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
+  await h.emit(failure("root"));
   assert.ok(h.events.every((event) => event.session_dir === "/work/actual-project" && !("tmux_session" in event)));
   assert.ok(h.calls.every((call) => call.command[0] === "agent-notify"));
 });
@@ -1497,6 +1896,7 @@ test("canonical subprocess arguments, discarded output, ten-second deadline and 
   const stalled = deferred();
   const h = createHarness(t, { delivery() { return stalled.promise; } });
   await h.emit(permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
   assert.deepEqual(h.calls[0].command, ["agent-notify", "event"]);
   assert.deepEqual(h.events[0], { source: "opencode", event: "attention", session_id: "root", session_dir: "/work/root", request_id: "request" });
   assert.equal(h.calls[0].options.stdout, "ignore");
@@ -1507,6 +1907,7 @@ test("canonical subprocess arguments, discarded output, ten-second deadline and 
   assert.equal(h.calls[0].kills, 1);
   const bad = createHarness(t, { delivery() { throw new Error("private spawn error"); } });
   await bad.emit(permission("root", "asked"), permission("root", "asked", "second"));
+  await bad.scheduler.advanceBy(1000);
   assert.equal(bad.events.length, 2);
 });
 
@@ -1529,6 +1930,7 @@ test("cleanup aborts stream, cancels pending context/lookup/queues, and terminat
   const delivery = deferred();
   const d = createHarness(t, { delivery() { return delivery.promise; } });
   await d.emit(permission("root", "asked"), permission("root", "asked", "queued"));
+  await d.scheduler.advanceBy(1000);
   d.cleanup();
   assert.equal(d.calls[0].kills, 1);
   delivery.resolve(0);
@@ -1572,6 +1974,7 @@ await writeFile(process.env.NOTIFIER_OUTPUT, input);
     return once(child, "exit").then(() => exited.resolve());
   } });
   await h.emit(permission("root", "asked"));
+  await h.scheduler.advanceBy(1000);
   await exited.promise;
   assert.deepEqual(JSON.parse(await readFile(received, "utf8")), h.events[0]);
 });

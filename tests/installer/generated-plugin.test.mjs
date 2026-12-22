@@ -75,12 +75,10 @@ try {
   send("form.cancelled", { sessionID: "generated-plugin", id: "generated-form" });
   send("session.execution.succeeded", { sessionID: "generated-plugin" });
   send("session.status", { sessionID: "generated-plugin", status: { type: "idle" } });
-  await waitFor(6);
+  await waitFor(4);
   const base = { source: "opencode", session_id: "generated-plugin", session_dir: "/tmp/generated-plugin" };
   assert.deepEqual(submissions, [
     { ...base, event: "began", request_id: "" },
-    { ...base, event: "attention", request_id: "generated-request" },
-    { ...base, event: "attention-cleared", request_id: "generated-request" },
     { ...base, event: "attention", request_id: "generated-form" },
     { ...base, event: "attention-cleared", request_id: "generated-form" },
     { ...base, event: "completed", request_id: "" },

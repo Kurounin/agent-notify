@@ -10,6 +10,7 @@ const MESSAGE_FETCH_LIMIT = 12;
 const MESSAGE_FETCH_TIMEOUT_MS = 1_000;
 const SUBPROCESS_OUTER_TIMEOUT_MS = 10_000;
 const ROOT_QUIESCENCE_MS = 50;
+const PERMISSION_GRACE_MS = 1_000;
 const EXCERPT_TRUNCATION_MARKER = "…";
 const EXCERPT_CODE_MARKER = "[code]";
 const SETTINGS_RELATIVE_PATH = "/Library/Application Support/agent-notify/settings.conf";
@@ -223,7 +224,7 @@ function setupAdapter(ctx) {
   const instanceLocation = boundedLocation(ctx.location);
   const candidates = new Map();
   const notificationTails = new Map();
-  const queuedControls = new Set();
+  const movableNotifications = new Set();
   const timers = new Map();
   const children = new Map();
   let stopped = false;
@@ -296,9 +297,10 @@ function setupAdapter(ctx) {
   // Every live instance keeps receiving a relinquished session's events; departed drops them without a lookup.
   function relinquish(id) {
     departed.add(id);
+    retirePermissions(id);
     sessions.delete(id);
     for (const [shellID, sessionID] of shells) if (sessionID === id) shells.delete(shellID);
-    for (const queued of queuedControls) if (queued.event.session_id === id) queuedControls.delete(queued);
+    for (const queued of movableNotifications) if (queued.event.session_id === id) movableNotifications.delete(queued);
   }
 
   function validRelationship(id, metadata) {
@@ -337,6 +339,7 @@ function setupAdapter(ctx) {
     const blocked = [];
     for (const entry of pendingIntake) {
       if (!validOwner(entry.event.sessionID, entry.token)) {
+        cancelTimer(entry.event.permission?.timer);
         pendingIntake.delete(entry);
         continue;
       }
@@ -380,7 +383,8 @@ function setupAdapter(ctx) {
     const relationship = validRelationship(id, metadata);
     if (!session) {
       session = { directory, parentID: undefined, status: "unknown", executing: false, outcome: undefined,
-        turnOpen: false, requests: new Set(), inbox: new Map(), awaitingOutcome: false, relationshipKnown: false };
+        turnOpen: false, requests: new Set(), permissions: new Map(), inbox: new Map(),
+        awaitingOutcome: false, relationshipKnown: false };
       sessions.set(id, session);
     }
     if (relationship && session.parentID !== parentID) {
@@ -466,16 +470,84 @@ function setupAdapter(ctx) {
     });
   }
 
-  function notify(kind, sessionID, requestID = "", excerpt, guard = () => true, commit) {
+  function notify(kind, sessionID, requestID = "", { excerpt, guard = () => true, commit, retainOnMove } = {}) {
     const directory = sessions.get(sessionID)?.directory;
     const event = { source: SOURCE, kind, session_id: sessionID, session_dir: directory, request_id: requestID };
     if (excerpt) event.excerpt = excerpt;
     const queued = { event, token: ownership.get(sessionID) };
-    if (kind === "began" || kind === "reset") queuedControls.add(queued);
+    if (kind === "began" || kind === "reset" || retainOnMove) movableNotifications.add(queued);
     queueNotification(sessionID, () => {
-      queuedControls.delete(queued);
+      movableNotifications.delete(queued);
       if (validOwner(sessionID, queued.token) && guard()) return submit(event, commit);
     });
+  }
+
+  function retirePermissions(id) {
+    const requests = sessions.get(id)?.permissions;
+    if (!requests) return;
+    for (const request of requests.values()) cancelTimer(request.timer);
+    requests.clear();
+  }
+
+  function isOutcome(event) {
+    return ["succeeded", "failed", "interrupted"].includes(event.kind);
+  }
+
+  function mayActivate(event) {
+    return event.kind === "started" || event.status === "busy" || event.status === "retry";
+  }
+
+  // Replies and outcomes cancel earlier asks immediately. Submitted requests stay
+  // in reduction order so a reply before an outcome still gets its clear.
+  function cancelUnsubmitted(id, requestID) {
+    for (const { event } of pendingIntake) {
+      if (event.sessionID !== id || !event.permission || (requestID && event.requestID !== requestID)) continue;
+      cancelTimer(event.permission.timer);
+      event.permission = undefined;
+    }
+    const requests = sessions.get(id)?.permissions;
+    if (!requests) return;
+    for (const [key, request] of requests) {
+      if (request.submitted || (requestID && key !== requestID)) continue;
+      cancelTimer(request.timer);
+      requests.delete(key);
+    }
+  }
+
+  function queuePermission(id, requestID, request) {
+    const session = sessions.get(id);
+    if (session?.permissions.get(requestID) !== request || request.timer !== undefined) return;
+    notify("attention", id, requestID, {
+      retainOnMove: true,
+      guard: () => {
+        if (session.permissions.get(requestID) !== request) return false;
+        // A retry can activate a child even when its parent is still unknown.
+        // Let the ordered reducer decide whether it replaces this execution.
+        if (!session.executing) {
+          for (const { event } of pendingIntake) {
+            if (event.sessionID === id && mayActivate(event)) {
+              request.deferred = true;
+              return false;
+            }
+          }
+        }
+        return true;
+      },
+      commit: () => { request.submitted = true; },
+    });
+  }
+
+  function observePermission(event) {
+    const { sessionID: id, requestID } = event;
+    if (event.kind === "cleared") return cancelUnsubmitted(id, requestID);
+    // Time each candidate from intake. Only the first with usable context
+    // becomes the outstanding request when the lookups reduce in order.
+    const request = { submitted: false, deferred: false };
+    event.permission = request;
+    request.timer = later(() => {
+      request.timer = undefined;
+      queuePermission(id, requestID, request);
+    }, PERMISSION_GRACE_MS);
   }
 
   function considerCompletions() {
@@ -496,9 +568,12 @@ function setupAdapter(ctx) {
           if (!valid()) return;
           const excerpt = await sessionExcerpt(rootID);
           if (!valid()) return;
-          notify("completed", rootID, "", excerpt, valid, () => {
-            sessions.get(rootID).turnOpen = false;
-            cancelCandidate(rootID);
+          notify("completed", rootID, "", {
+            excerpt, guard: valid,
+            commit: () => {
+              sessions.get(rootID).turnOpen = false;
+              cancelCandidate(rootID);
+            },
           });
         })().catch(() => {});
       }, ROOT_QUIESCENCE_MS);
@@ -507,6 +582,7 @@ function setupAdapter(ctx) {
 
   function activate(id, session) {
     if (session.executing) return;
+    retirePermissions(id);
     session.executing = true;
     session.outcome = undefined;
     session.requests.clear();
@@ -521,25 +597,46 @@ function setupAdapter(ctx) {
     const id = event.sessionID;
     if (!validOwner(id, token)) return;
     if (event.kind !== "moved" && ownedElsewhere(details)) {
+      cancelTimer(event.permission?.timer);
       relinquish(id);
       return;
     }
     if (event.kind === "moved" && !sameLocation(details?.location, event.nativeLocation)) details = undefined;
     const session = recordMetadata(event, details);
+    if (event.family === "permission") {
+      const current = session?.permissions.get(event.requestID);
+      if (event.kind === "cleared") {
+        if (current?.submitted) {
+          session.permissions.delete(event.requestID);
+          notify("attention-cleared", id, event.requestID, { retainOnMove: true });
+        }
+      } else if (event.permission) {
+        if (!session || current) return cancelTimer(event.permission.timer);
+        session.permissions.set(event.requestID, event.permission);
+        queuePermission(id, event.requestID, event.permission);
+      }
+      return;
+    }
     if (!session) return;
     if (["created", "moved", "shell-started"].includes(event.kind)) return;
+    if (mayActivate(event) && (event.status !== "retry" || session.parentID || session.turnOpen)) activate(id, session);
     if (event.kind === "started") {
-      activate(id, session);
       session.status = "busy";
     } else if (event.kind === "status") {
-      if (event.status === "busy") activate(id, session);
-      if (event.status === "retry" && !session.executing && (session.parentID || session.turnOpen)) activate(id, session);
       session.status = event.status;
+      if (event.status === "retry") {
+        for (const [requestID, request] of session.permissions) {
+          if (!request.deferred) continue;
+          request.deferred = false;
+          queuePermission(id, requestID, request);
+        }
+      }
       if (event.status === "retry" && event.requestID && !session.requests.has(`retry:${event.requestID}`)) {
         session.requests.add(`retry:${event.requestID}`);
         notify("attention", id, event.requestID);
       }
-    } else if (["succeeded", "failed", "interrupted"].includes(event.kind)) {
+    } else if (isOutcome(event)) {
+      retirePermissions(id);
       if (!session.executing && session.outcome === event.kind && !session.awaitingOutcome) return;
       if (!session.executing && session.outcome && !session.awaitingOutcome && event.kind === "succeeded") return;
       session.executing = false;
@@ -551,7 +648,7 @@ function setupAdapter(ctx) {
       session.requests.clear();
       if (event.kind !== "succeeded") {
         session.turnOpen = false;
-        notify(event.kind === "failed" ? "failed" : "reset", id, "", event.errorText);
+        notify(event.kind === "failed" ? "failed" : "reset", id, "", { excerpt: event.errorText });
       }
     } else if (event.kind === "enqueued") {
       if (!session.inbox.has(event.requestID)) session.inbox.set(event.requestID, "pending");
@@ -596,8 +693,7 @@ function setupAdapter(ctx) {
     }
     // Invalidation is synchronous at intake, not hidden behind metadata or delivery latency.
     const observedInbox = sessions.get(id)?.inbox;
-    const invalidating = ["started", "failed", "interrupted", "deleted", "moved", "shell-started"].includes(normalized.kind) ||
-      (normalized.kind === "status" && ["busy", "retry"].includes(normalized.status)) ||
+    const invalidating = mayActivate(normalized) || ["failed", "interrupted", "deleted", "moved", "shell-started"].includes(normalized.kind) ||
       (normalized.kind === "enqueued" && !observedInbox?.has(normalized.requestID)) ||
       (["delivered", "cancelled"].includes(normalized.kind) && observedInbox?.get(normalized.requestID) === "pending");
     // A deleted ID has no tree here; invalidating it as unknown would cancel every root with no drain to re-arm them.
@@ -605,10 +701,11 @@ function setupAdapter(ctx) {
     if (normalized.kind === "deleted") {
       const directory = sessions.get(id)?.directory ?? normalized.directory;
       ownership.set(id, {});
+      retirePermissions(id);
       sessions.delete(id);
       for (const [shellID, sessionID] of shells) if (sessionID === id) shells.delete(shellID);
       deleted.add(id);
-      for (const queued of queuedControls) if (queued.event.session_id === id) queuedControls.delete(queued);
+      for (const queued of movableNotifications) if (queued.event.session_id === id) movableNotifications.delete(queued);
       // The reset is owned by deletion, not by the removed observation state.
       // Queue it on the fresh token while rejecting all prior lookup/queue results.
       if (directory) {
@@ -633,9 +730,12 @@ function setupAdapter(ctx) {
       departed.delete(id);
       const session = sessions.get(id);
       if (session) session.directory = normalized.nativeLocation.directory;
-      // Unsubmitted begins/child resets remain necessary for the notifier's next execution.
-      // Refresh them in place in FIFO; submitted controls have already left this set.
-      for (const queued of queuedControls) {
+      // Creation or a completed lookup may establish ownership before the
+      // first event can reduce. Unresolved destination lookups alone cannot.
+      const retained = session || [...pendingIntake].some(({ event, details }) =>
+        event.sessionID === id && sameLocation(event.nativeLocation ?? details?.location, instanceLocation));
+      // Refresh controls and retained permissions in place, preserving their FIFO positions.
+      for (const queued of movableNotifications) {
         if (queued.event.session_id !== id || queued.token !== previousToken) continue;
         queued.token = ownership.get(id);
         queued.event.session_dir = normalized.nativeLocation.directory;
@@ -645,6 +745,12 @@ function setupAdapter(ctx) {
       // rejecting late results from the obsolete lookup tickets.
       for (const entry of pendingIntake) {
         if (entry.event.sessionID !== id) continue;
+        // A destination can adopt lifecycle inputs, but cannot replay an unowned permission.
+        if (!retained && entry.event.family === "permission") {
+          cancelTimer(entry.event.permission?.timer);
+          pendingIntake.delete(entry);
+          continue;
+        }
         entry.token = ownership.get(id);
         resolveEntry(entry);
       }
@@ -654,6 +760,8 @@ function setupAdapter(ctx) {
       deleted.delete(id);
       ownership.set(id, {});
     }
+    if (isOutcome(normalized)) cancelUnsubmitted(id);
+    if (normalized.family === "permission") observePermission(normalized);
     const entry = { event: normalized, token: ownership.get(id), ready: false, details: undefined };
     pendingIntake.add(entry);
     // Lookup latency is independent across events; reduction remains ordered within affected trees.
@@ -678,7 +786,7 @@ function setupAdapter(ctx) {
     departed.clear();
     pendingIntake.clear();
     notificationTails.clear();
-    queuedControls.clear();
+    movableNotifications.clear();
   }
 
   void (async () => {

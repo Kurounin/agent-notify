@@ -10,9 +10,11 @@ The installer validates these supported ranges before collecting credentials or 
 
 - macOS 13 through 27
 - Claude Code `>= 1.0.0, < 3.0.0`
-- OpenCode `>= 2.2.5, < 2.3.0` (native V2 only; V1 and earlier V2 releases are not supported)
+- OpenCode `>= 2.2.5, < 3.0.0` (native V2 only)
 
-OpenCode **2.2.5 is the runtime-verified baseline**: isolated checks passed for generated-plugin loading, native subscription, unload/reload, and background-child and background-shell output consumption with one original root begin/completion per scenario. With several live locations they also passed for one begin, child reset, and completion per prompt, and for no early completion from a location started while a root's shell ran. The accepted range includes later 2.2 patches; it does not mean every accepted release was individually runtime-tested, or that observed-tree quiescence is a global timing guarantee. Preflight accepts complete numeric version tokens, including the normal `opencode v2.2.5` output and optional `v` prefix; extra components, prerelease/build suffixes, and malformed output are rejected rather than truncated to a supported prefix. macOS and Claude policy are unchanged.
+OpenCode **2.2.5 is the runtime-verified baseline**. Isolated checks also passed on **2.6.7**. Both versions loaded the generated plugin, subscribed to native events, and handled unload and reload. In the background child and shell checks, each root turn began once and completed once, after the parent consumed the output. With several active locations, the checks recorded one begin, child reset, and completion per prompt. Starting another location while a root shell ran did not trigger early completion. These checks cover selected releases and scenarios; they do not guarantee timing across all sessions.
+
+Preflight accepts complete numeric versions with an optional `opencode` label and `v` prefix, such as `opencode v2.6.7`. It rejects extra components, prerelease or build suffixes, and malformed output.
 
 Install both `claude` and `opencode` so they are executable on `PATH`, and have a Pushover user key and application token ready. The project uses macOS built-ins: `/bin/zsh`, `/usr/bin/osascript` (JXA), `/usr/bin/security`, `/usr/bin/curl`, `shasum`, and standard BSD file utilities. No npm install or tmux installation is required for the runtime integration.
 

@@ -27,8 +27,19 @@ export HOME="$test_root/outer-home"
 "$root/bin/agent-notify" validate-version macos 27.0.1.1 >/dev/null 2>&1 && { print -u2 -- 'unparseable macOS 27 version accepted'; exit 1; }
 "$root/bin/agent-notify" validate-version claude-code 3.0.0 >/dev/null 2>&1 && { print -u2 -- 'unsupported Claude upper boundary accepted'; exit 1; }
 "$root/bin/agent-notify" validate-version claude-code 2.0.0.1 >/dev/null 2>&1 && { print -u2 -- 'unparseable Claude version accepted'; exit 1; }
-typeset -a supported_opencode_versions=(2.2.5 v2.2.5 'opencode 2.2.5' 'opencode v2.2.5' $'opencode\tv2.2.5' 2.2.6 2.2.9 v2.2.9 'opencode 2.2.9' 'opencode v2.2.9' $'opencode\tv2.2.9' 2.2.999 2.2.1000)
-typeset -a rejected_opencode_versions=(1.0.0 1.999.999 1.1000.27 1.1002.5 2.0.0 2.0.26 2.0.27 2.1.0 2.1.1005 2.2.1 2.2.4 2.3.0 v2.3.0 'opencode v2.3.0' 2.1000.27 3.0.0 2.2.5.1 2.2.5-rc.1 2.2.5+build.1 'opencode v2.2.5.1' 'opencode v2.2.5-rc.1' 'opencode v2.2.5+build.1' 2.2.9.1 2.2.9-rc.1 2.2.9+build.1 'opencode v2.2.9.1' 'opencode v2.2.9-rc.1' 'opencode v2.2.9+build.1' unknown 'opencode unknown' 'opencode v2.2.5 trailing' 'opencode v2.2.9 trailing' 'prefix 2.2.5' 2.2 '2.2.5 2.2.9' opencodet2.2.5 'opencode t2.2.5')
+typeset -a supported_opencode_versions=(
+  2.2.5 v2.2.5 'opencode 2.2.5' 'opencode v2.2.5' $'opencode\tv2.2.5' 2.2.6
+  2.2.9 v2.2.9 'opencode 2.2.9' 'opencode v2.2.9' $'opencode\tv2.2.9' 2.2.999 2.2.1000
+  2.3.0 v2.3.0 'opencode v2.3.0' 'opencode v2.6.7' 2.999.999 2.1000.27
+)
+typeset -a rejected_opencode_versions=(
+  1.0.0 1.999.999 1.1000.27 1.1002.5 2.0.0 2.0.26 2.0.27 2.1.0 2.1.1005 2.2.1 2.2.4
+  3.0.0 v3.0.0 'opencode v3.0.0' 3.0.1
+  2.2.5.1 2.2.5-rc.1 2.2.5+build.1 'opencode v2.2.5.1' 'opencode v2.2.5-rc.1' 'opencode v2.2.5+build.1'
+  2.2.9.1 2.2.9-rc.1 2.2.9+build.1 'opencode v2.2.9.1' 'opencode v2.2.9-rc.1' 'opencode v2.2.9+build.1'
+  'opencode v2.6.7-rc.1' unknown 'opencode unknown' 'opencode v2.2.5 trailing' 'opencode v2.2.9 trailing'
+  'prefix 2.2.5' 2.2 '2.2.5 2.2.9' opencodet2.2.5 'opencode t2.2.5'
+)
 for version in $supported_opencode_versions; do
   "$root/bin/agent-notify" validate-version opencode "$version" || { print -u2 -- 'supported OpenCode version rejected'; exit 1; }
 done
